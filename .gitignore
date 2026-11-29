@@ -1,0 +1,6 @@
+/.build/
+/dist/
+/最初总体要求.txt
+.vs/
+**/bin/
+**/obj/

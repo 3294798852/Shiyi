@@ -1,0 +1,249 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using Shiyi;
+
+internal static partial class DesktopChecks
+{
+    [DllImport("user32")] private static extern uint GetDpiForWindow(IntPtr handle);
+    private static IEnumerable<Control> Contents(Control container)
+    {
+        foreach (Control child in container.Controls)
+        {
+            yield return child;
+            foreach (var nested in Contents(child)) yield return nested;
+        }
+    }
+    private static Button ActionButton(Control form, string caption) =>
+        Contents(form).OfType<Button>().Single(b => b.Visible && b.Text == caption);
+    private static T Field<T>(Control form, string name) where T : Control =>
+        Contents(form).OfType<T>().Single(c => c.Visible && c.AccessibleName == name);
+    private static Panel SettingsPage(Form form, string caption)
+    {
+        ActionButton(form, caption).PerformClick();
+        Application.DoEvents();
+        return Field<Panel>(form, caption);
+    }
+    private static void OpenSettings(MainWindow main, Action<SettingsWindow> exercise)
+    {
+        Exception failure = null;
+        bool visited = false;
+        main.BeginInvoke((Action)(() =>
+        {
+            var form = Application.OpenForms.OfType<SettingsWindow>().Single();
+            try { exercise(form); visited = true; }
+            catch (Exception ex) { failure = ex; }
+            finally { if (form.DialogResult == DialogResult.None) form.Close(); }
+        }));
+        ActionButton(main, "设置").PerformClick();
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+        AssertLayout(visited, "settings did not open from the editor");
+    }
+    private static bool LayoutItem(Control c) => c.Visible && (c is ButtonBase || c is ComboBox || c is TextBoxBase || c is Label);
+    private static Rectangle ScreenBounds(Control c) => c.RectangleToScreen(c.ClientRectangle);
+    private static Rectangle VisibleBounds(Control c)
+    {
+        var rect = ScreenBounds(c);
+        for (var parent = c.Parent; parent != null; parent = parent.Parent)
+            rect.Intersect(ScreenBounds(parent));
+        return rect;
+    }
+    private static void AssertLayout(bool ok, string detail)
+    {
+        if (!ok) throw new InvalidOperationException(detail);
+    }
+    private static void PreviewSettings(Form form, string path, string[] categories, string current)
+    {
+        Preview(form.Handle, path);
+        if (SystemInformation.HighContrast) return;
+        using (var bitmap = new Bitmap(path))
+        {
+            foreach (string name in categories)
+            {
+                var button = ActionButton(form, name);
+                var clearSpace = new Point(button.Width - button.DeviceDpi / 8, button.Height / 2);
+                var p = form.PointToClient(button.PointToScreen(clearSpace));
+                var pixel = bitmap.GetPixel(p.X, p.Y);
+                bool Near(Color color) => Math.Abs(pixel.R - color.R) <= 5 && Math.Abs(pixel.G - color.G) <= 5 && Math.Abs(pixel.B - color.B) <= 5;
+                AssertLayout(name == current ? Near(Ui.Selected) : Near(Ui.Binding) || Near(Ui.ResultBand),
+                    "stale sidebar paint on " + name + " while viewing " + current);
+            }
+        }
+    }
+    private static void Describe(Form form, string stage)
+    {
+        var items = Contents(form).Where(LayoutItem).ToArray();
+        var bounds = items.Select(VisibleBounds).ToArray();
+        for (int i = 0; i < items.Length; i++)
+        {
+            var item = items[i];
+            if (item is CommandButton)
+                AssertLayout(item.Width >= item.PreferredSize.Width - 2, stage + " button clipped: " + item.Text);
+            if (form is MainWindow || item is CommandButton command && (command.Current || command.Text == "保存" || command.Text == "关闭"))
+                AssertLayout(bounds[i].Size == item.ClientSize, stage + " control outside viewport: " + (item.AccessibleName ?? item.Text));
+            if (item is Label label && !label.AutoEllipsis && label.Text.Length > 0)
+                AssertLayout(label.GetPreferredSize(new Size(label.Width, 0)).Height <= label.Height + 1, stage + " label clipped: " + label.Text);
+            for (int j = i + 1; j < items.Length; j++)
+            {
+                var hit = Rectangle.Intersect(bounds[i], bounds[j]);
+                AssertLayout(hit.Width <= 1 || hit.Height <= 1, stage + " overlap: " + item.Text + " / " + items[j].Text);
+            }
+        }
+        foreach (var fields in Contents(form).OfType<Fields>().Where(f => f.Visible))
+        {
+            var rows = fields.Controls.Cast<Control>().Where(c => c.Visible).GroupBy(fields.GetRow).OrderBy(g => g.Key);
+            int bottom = 0;
+            foreach (var row in rows)
+            {
+                AssertLayout(row.Min(c => c.Top) >= bottom, stage + " field rows overlap: " + row.Key);
+                bottom = row.Max(c => c.Bottom);
+            }
+        }
+        Console.WriteLine($"LAYOUT {stage} dpi={GetDpiForWindow(form.Handle)} client={form.ClientSize} controls={items.Length} overlaps=0");
+    }
+    private static void ScrollPage(Form form, Panel page, string stage)
+    {
+        var save = ActionButton(form, "保存");
+        var footer = VisibleBounds(save);
+        AssertLayout(!page.HorizontalScroll.Visible, stage + " has horizontal overflow");
+        if (!page.VerticalScroll.Visible) return;
+        page.AutoScrollPosition = new Point(0, page.VerticalScroll.Maximum);
+        Application.DoEvents();
+        var last = Contents(page).Where(LayoutItem).OrderByDescending(c => ScreenBounds(c).Bottom).First();
+        AssertLayout(VisibleBounds(last) == ScreenBounds(last), stage + " last item unreachable: " + last.Text);
+        AssertLayout(VisibleBounds(save) == footer && footer.Size == save.ClientSize, stage + " footer moved with content");
+        Describe(form, stage + "-bottom");
+        page.AutoScrollPosition = Point.Empty;
+    }
+    internal static int Layout(string root, string desktop, bool logical96)
+    {
+        DesktopIsolation.VerifyHidden(desktop);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        SetThreadDpiAwarenessContext((IntPtr)(logical96 ? -1 : -4));
+        string dest = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, logical96 ? "../../../../layout-96" : "../../../../layout"));
+        Directory.CreateDirectory(dest);
+        var store = new Store(root);
+        var options = new Options { Source = "en", Target = "zh-CN" };
+        foreach (var action in HotkeyWindow.Actions) options.Hotkeys[action] = "";
+        const string original = "The meeting has moved to Thursday morning.\r\nPlease bring the latest drawings.";
+        const string translated = "会议已改到周四上午。\r\n请带上最新版图纸。";
+        options.Terms.Add(new Term { From = "en", Original = original, To = "zh-CN", Translation = translated });
+        store.Save(options);
+        using (var signal = new EventWaitHandle(false, EventResetMode.AutoReset))
+        using (var app = new DesktopApp(store, signal, false, new LoginStartup(Application.ExecutablePath, root, "layout")))
+        {
+            var main = Application.OpenForms.OfType<MainWindow>().Single();
+            Exception failure = null;
+            main.BeginInvoke((Action)(() =>
+            {
+                try { VerifyLayout(main, store, logical96, dest, original, translated); }
+                catch (Exception ex) { failure = ex; }
+                finally { app.Quit(); }
+            }));
+            Application.Run(app);
+            if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+        }
+        return 0;
+    }
+    private static void VerifyLayout(MainWindow main, Store store, bool logical96, string dest, string original, string translated)
+    {
+        AssertLayout(!logical96 || GetDpiForWindow(main.Handle) == 96, "96 DPI fixture is not at 96 DPI");
+        var input = (TextBox)Contents(main).Single(c => c.Name == "SourceText");
+        var output = (TextBox)Contents(main).Single(c => c.Name == "TranslatedText");
+        input.Text = original;
+        Contents(main).OfType<Button>().Single(b => b.Text.Contains("Ctrl+Enter")).PerformClick();
+        Until(() => output.Text == translated, "layout sample translated");
+        Describe(main, "editor");
+        Preview(main.Handle, Path.Combine(dest, "main.png"));
+        main.Size = main.MinimumSize;
+        Settle();
+        Describe(main, "editor-min");
+        bool HasBar() => (GetWindowLong(input.Handle, -16) & 0x200000) != 0;
+        AssertLayout(!HasBar(), "short text has a vertical scrollbar");
+        input.Text = string.Concat(Enumerable.Repeat("long wrapped lines ", 400));
+        AssertLayout(HasBar(), "long wrapped text cannot scroll");
+        input.Text = original;
+        AssertLayout(!HasBar(), "vertical scrollbar stayed after shorter text");
+        OpenSettings(main, form =>
+        {
+            var normal = form.Size;
+            var work = new Rectangle(0, 0, normal.Width, form.MinimumSize.Height + 24);
+            Ui.FitWindow(form, work);
+            AssertLayout(work.Contains(form.Bounds), "small work area hides part of the settings window");
+            var captions = new[] { "翻译", "图像与语音", "术语", "快捷键", "存储与模型" };
+            foreach (var size in new[] { normal, form.MinimumSize })
+            {
+                form.Size = size;
+                foreach (string caption in captions)
+                {
+                    var page = SettingsPage(form, caption);
+                    if (caption == "存储与模型")
+                        Until(() => Contents(form).OfType<Label>().Any(l => l.Visible && l.Text == "存储用量已更新"), "storage usage shown");
+                    string stage = caption + (size == normal ? "" : "-min");
+                    Describe(form, stage);
+                    if (size == normal) PreviewSettings(form, Path.Combine(dest, stage + ".png"), captions, caption);
+                    ScrollPage(form, page, stage);
+                }
+            }
+            var media = SettingsPage(form, "图像与语音");
+            Ui.Pick(Field<ComboBox>(media, "识别引擎"), "tesseract");
+            Ui.Pick(Field<ComboBox>(media, "转写引擎"), "whisper");
+            Ui.Pick(Field<ComboBox>(media, "朗读引擎"), "azure");
+            Field<TextBox>(media, "Azure 区域").Text = "eastasia";
+            AssertLayout(Contents(media).OfType<Button>().Count(b => b.Visible && b.Text == "浏览") == 4, "local path pickers missing");
+            Describe(form, "local-media-min");
+            ScrollPage(form, media, "local-media-min");
+            Ui.Pick(Field<ComboBox>(media, "朗读引擎"), "http");
+            AssertLayout(!Contents(media).Any(c => c.Visible && c.AccessibleName == "Azure 区域"), "inactive Azure fields visible");
+            Ui.Pick(Field<ComboBox>(media, "识别引擎"), "http");
+            Ui.Pick(Field<ComboBox>(media, "转写引擎"), "http");
+            Describe(form, "custom-media-min");
+            ScrollPage(form, media, "custom-media-min");
+            Ui.Pick(Field<ComboBox>(media, "转写引擎"), "azure");
+            AssertLayout(Field<TextBox>(media, "Azure 区域").Text == "eastasia", "switching services lost Azure settings");
+            foreach (string name in new[] { "识别引擎", "转写引擎", "朗读引擎" })
+                Ui.Pick(Field<ComboBox>(media, name), "windows");
+            var translation = SettingsPage(form, "翻译");
+            var engine = Field<ComboBox>(translation, "翻译引擎");
+            engine.Focus();
+            engine.DroppedDown = true;
+            AssertLayout(engine.DroppedDown && engine.ItemHeight >= Math.Ceiling(engine.Font.GetHeight(engine.DeviceDpi)),
+                "native service list opens with room for its font");
+            Desktop.PostMessage(engine.Handle, 0x0100, (IntPtr)Keys.Down, (IntPtr)1);
+            Desktop.PostMessage(engine.Handle, 0x0100, (IntPtr)Keys.Enter, (IntPtr)1);
+            Until(() => !engine.DroppedDown && Ui.Id(engine) == "libre", "keyboard selects an item in the themed service list");
+            Ui.Pick(engine, "llm");
+            Describe(form, "llm-min");
+            ScrollPage(form, translation, "llm-min");
+            form.Size = normal;
+            Field<TextBox>(form, "补充指令").Text = "工程图纸中的术语沿用原文。";
+            Ui.Pick(engine, "memory");
+            Ui.Pick(engine, "llm");
+            AssertLayout(Field<TextBox>(form, "补充指令").Text.Contains("工程图纸"), "engine switch lost the prompt draft");
+            Describe(form, "llm");
+            Preview(form.Handle, Path.Combine(dest, "llm.png"));
+            var nav = ActionButton(form, "翻译");
+            nav.Focus();
+            Desktop.PostMessage(nav.Handle, 0x0100, (IntPtr)Keys.Down, IntPtr.Zero);
+            Until(() => media.Visible, "keyboard navigation");
+            ActionButton(form, "保存").PerformClick();
+            var saved = store.Load();
+            AssertLayout(saved.Translator == "llm" && saved.Prompt.Contains("工程图纸"),
+                "save did not persist engine and prompt: " + string.Join(" ", Contents(form).OfType<Label>().Where(l => l.Visible).Select(l => l.Text)));
+        });
+        OpenSettings(main, form =>
+        {
+            Field<TextBox>(form, "补充指令").Text = "discard draft";
+            ActionButton(form, "关闭").PerformClick();
+            AssertLayout(store.Load().Prompt.Contains("工程图纸"), "closing settings persisted an unsaved draft");
+        });
+        Contents(main).OfType<CheckBox>().Single(c => c.Visible && c.Text == "衔接上下文").Checked = true;
+        Describe(main, "editor-context-min");
+    }
+}
