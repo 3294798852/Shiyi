@@ -17,47 +17,37 @@ namespace Shiyi
     }
     internal static class Ui
     {
-        internal static readonly Color Ink = Color.FromArgb(49, 50, 39), Muted = Color.FromArgb(96, 98, 79),
-            Paper = Color.FromArgb(238, 240, 221), Binding = Color.FromArgb(227, 232, 204),
-            Sheet = Color.FromArgb(252, 250, 241), ResultSheet = Color.FromArgb(246, 248, 233),
-            SourceBand = Color.FromArgb(242, 239, 223), ResultBand = Color.FromArgb(232, 237, 212),
-            Line = Color.FromArgb(197, 199, 173), ControlLine = Color.FromArgb(133, 137, 110),
-            Accent = Color.FromArgb(77, 96, 60), Selected = Color.FromArgb(211, 221, 185),
-            AccentHover = Color.FromArgb(65, 83, 52), AccentPressed = Color.FromArgb(53, 68, 45),
-            DisabledFill = Color.FromArgb(231, 232, 216), DisabledInk = Color.FromArgb(101, 104, 83),
-            Clay = Color.FromArgb(153, 86, 56);
+        internal static readonly Color Ink = Color.FromArgb(32, 42, 43), Muted = Color.FromArgb(86, 103, 101),
+            Paper = Color.FromArgb(247, 249, 248), Binding = Color.FromArgb(237, 243, 240),
+            Sheet = Color.White, ResultSheet = Color.FromArgb(233, 246, 239), ResultInk = Color.FromArgb(18, 53, 44),
+            SourceBand = Color.FromArgb(244, 247, 246), ResultBand = Color.FromArgb(222, 238, 230),
+            Line = Color.FromArgb(218, 226, 222), ControlLine = Color.FromArgb(164, 181, 174),
+            Accent = Color.FromArgb(17, 113, 89), Selected = Color.FromArgb(204, 232, 219),
+            AccentHover = Color.FromArgb(12, 94, 76), AccentPressed = Color.FromArgb(11, 77, 61),
+            StopInk = Color.FromArgb(164, 54, 54), StopSurface = Color.FromArgb(254, 234, 230),
+            DisabledFill = Color.FromArgb(235, 239, 237), DisabledInk = Color.FromArgb(106, 122, 117);
         internal static readonly Font Body = new Font("Microsoft YaHei UI", 10), Small = new Font("Microsoft YaHei UI", 9),
-            Strong = new Font("Microsoft YaHei UI", 10, FontStyle.Bold), Editor = new Font("Microsoft YaHei UI", 12),
-            Title = HeadingFont(), Section = new Font(Title.FontFamily, 13, FontStyle.Bold),
-            Symbols = new Font("Segoe MDL2 Assets", 11);
-        private static Font HeadingFont()
+            Strong = new Font("Microsoft YaHei UI", 10, FontStyle.Bold), Editor = new Font("Microsoft YaHei", 16),
+            Title = new Font("Microsoft YaHei UI", 15, FontStyle.Bold), Section = new Font("Microsoft YaHei UI", 11, FontStyle.Bold),
+            Symbols = new Font("Segoe MDL2 Assets", 12);
+        internal static void DrawSurface(Graphics g, Size size, Color fill, Color edge, int radius)
         {
-            try { using (var face = new FontFamily("Noto Serif SC")) return new Font(face, 18, FontStyle.Bold); }
-            catch (ArgumentException) { return new Font("SimSun", 18, FontStyle.Bold); }
-        }
-        internal static Bitmap CreatePaperGrain()
-        {
-            var tile = new Bitmap(64, 64);
-            using (var g = Graphics.FromImage(tile))
-            using (var fleck = new Pen(Color.FromArgb(7, 111, 100, 68)))
-            using (var light = new Pen(Color.FromArgb(25, 255, 253, 235)))
+            if (size.Width < 4 || size.Height < 4) return;
+            var r = new RectangleF(0.6f, 0.6f, size.Width - 1.2f, size.Height - 1.2f);
+            float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+            using (var path = new GraphicsPath())
+            using (var brush = new SolidBrush(fill))
+            using (var pen = new Pen(edge))
             {
-                g.Clear(Binding);
-                var pattern = new Random(41);
-                for (int i = 0; i < 190; i++)
-                {
-                    int x = pattern.Next(tile.Width), y = pattern.Next(tile.Height);
-                    g.DrawLine(i % 3 == 0 ? light : fleck, x, y, x + pattern.Next(1, 4), y);
-                }
+                path.AddArc(r.Left, r.Top, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillPath(brush, path);
+                g.DrawPath(pen, path);
             }
-            return tile;
-        }
-        internal static void PaperBand(Control band, Image grain, DockStyle edge)
-        {
-            band.BackColor = Binding;
-            band.BackgroundImage = grain;
-            band.BackgroundImageLayout = ImageLayout.Tile;
-            AddRule(band, edge);
         }
         internal static void AddRule(Control surface, DockStyle edge)
         {
@@ -112,13 +102,26 @@ namespace Shiyi
         }
         internal static ComboBox Combo()
         {
-            var box = new ComboBox
+            var box = new ComboBox();
+            ConfigureCombo(box);
+            return box;
+        }
+        internal static void ConfigureCombo(ComboBox box)
+        {
+            bool language = box is LanguageBox;
+            box.DropDownStyle = ComboBoxStyle.DropDownList;
+            box.DrawMode = DrawMode.OwnerDrawFixed;
+            box.BackColor = language ? Paper : Sheet;
+            box.ForeColor = Ink;
+            box.Font = Body;
+            box.IntegralHeight = false;
+            box.DropDownHeight = 310;
+            box.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            void SizeItems()
             {
-                DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Standard,
-                DrawMode = DrawMode.OwnerDrawFixed, BackColor = Sheet, ForeColor = Ink, Font = Body,
-                IntegralHeight = false, DropDownHeight = 310, Anchor = AnchorStyles.Left | AnchorStyles.Right
-            };
-            void SizeItems() => box.ItemHeight = (int)Math.Ceiling(box.Font.GetHeight(box.DeviceDpi)) + Math.Max(2, box.DeviceDpi / 48);
+                int padding = language ? box.DeviceDpi * 11 / 96 : Math.Max(2, box.DeviceDpi / 48);
+                box.ItemHeight = (int)Math.Ceiling(box.Font.GetHeight(box.DeviceDpi)) + padding;
+            }
             box.HandleCreated += (s, e) => SizeItems();
             box.DpiChangedAfterParent += (s, e) => SizeItems();
             box.DrawItem += (s, e) =>
@@ -132,7 +135,6 @@ namespace Shiyi
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 e.DrawFocusRectangle();
             };
-            return box;
         }
         internal static string Id(ComboBox c) => (c.SelectedItem as Choice)?.Id;
         internal static void Pick(ComboBox c, string id)
@@ -151,7 +153,58 @@ namespace Shiyi
             new Choice("llm","兼容 Chat Completions 的模型"),new Choice("ollama","Ollama · 本机模型") };
     }
 
-    internal enum ButtonTone { Normal, Primary, Quiet, Navigation }
+    // Keep Windows' language list, keyboard navigation and accessibility. Only the closed caption is custom.
+    internal sealed class LanguageBox : ComboBox
+    {
+        private string resolved;
+        internal string Resolved
+        {
+            get => resolved;
+            set { if (value != resolved) { resolved = value; Invalidate(); } }
+        }
+        internal LanguageBox()
+        {
+            Ui.ConfigureCombo(this);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            MaximumSize = new Size(202, 0);
+            MinimumSize = new Size(172, 0);
+        }
+        protected override void OnSelectedIndexChanged(EventArgs e) { base.OnSelectedIndexChanged(e); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Invalidate(); }
+        protected override void OnDropDownClosed(EventArgs e) { base.OnDropDownClosed(e); Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            bool auto = resolved != null && (Ui.Id(this) == "auto" || Ui.Id(this) == "pair");
+            string language = auto ? Languages.Name(resolved) : Text;
+            const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
+                TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+            int unit = DeviceDpi / 12;
+            int measured = TextRenderer.MeasureText(g, language, Ui.Section, Size.Empty, flags & ~TextFormatFlags.EndEllipsis).Width;
+            int width = Math.Max(1, Math.Min(measured + 1, Width - 4 * unit));
+            bool active = DroppedDown || ClientRectangle.Contains(PointToClient(MousePosition));
+            var ink = SystemInformation.HighContrast ? SystemColors.WindowText : active ? Ui.Accent : ForeColor;
+            g.Clear(SystemInformation.HighContrast ? SystemColors.Window : BackColor);
+            TextRenderer.DrawText(g, language, Ui.Section, new Rectangle(unit, 0, width, Height), ink, flags);
+            int x = width + 2 * unit, y = Height / 2;
+            using (var pen = new Pen(ink, DeviceDpi / 64f))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.DrawLines(pen, new[] { new Point(x, y - unit / 4), new Point(x + unit / 2, y + unit / 4), new Point(x + unit, y - unit / 4) });
+            }
+            if (auto && Width > x + 3 * unit)
+                TextRenderer.DrawText(g, Text, Ui.Small, new Rectangle(x + 3 * unit, 0, Width - x - 3 * unit, Height),
+                    SystemInformation.HighContrast ? ink : Ui.Muted, flags);
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -1, -1), ink, BackColor);
+        }
+    }
+
+    internal enum ButtonTone { Normal, Primary, Quiet, Icon, Navigation }
 
     // Keep the native Button input, accessibility and dialog semantics; share one visual treatment.
     internal sealed class CommandButton : Button
@@ -159,6 +212,7 @@ namespace Shiyi
         private readonly string glyph;
         private readonly ButtonTone tone;
         private bool hover, pressed, current;
+        internal bool Outlined { get; set; }
         internal bool Current
         {
             get => current;
@@ -185,10 +239,12 @@ namespace Shiyi
         private const TextFormatFlags Flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
         public override Size GetPreferredSize(Size proposedSize)
         {
+            if (tone == ButtonTone.Icon) return new Size(Px(36), Px(36));
             var label = TextRenderer.MeasureText(Text, Font, Size.Empty, Flags);
             int icon = glyph == null ? 0 : Px(22);
-            return new Size(label.Width + icon + Px(tone == ButtonTone.Primary ? 34 : 22),
-                Math.Max(label.Height + Px(10), Px(tone == ButtonTone.Navigation ? 40 : 33)));
+            int padding = tone == ButtonTone.Primary ? 32 : tone == ButtonTone.Quiet ? (glyph == null ? 8 : 3) : 22;
+            return new Size(label.Width + icon + Px(padding),
+                Math.Max(label.Height + Px(10), Px(tone == ButtonTone.Navigation ? 40 : tone == ButtonTone.Primary ? 37 : 34)));
         }
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = pressed = false; Invalidate(); }
@@ -199,6 +255,9 @@ namespace Shiyi
         protected override void OnPaint(PaintEventArgs e)
         {
             bool nav = tone == ButtonTone.Navigation;
+            bool iconOnly = tone == ButtonTone.Icon;
+            bool quiet = tone == ButtonTone.Quiet || iconOnly;
+            bool stopping = Text == "停止朗读" || Text == "结束录音";
             Color parent = Parent?.BackColor ?? Ui.Paper;
             Color fill, ink, edge;
             if (SystemInformation.HighContrast)
@@ -207,7 +266,18 @@ namespace Shiyi
                 ink = !Enabled ? SystemColors.GrayText : fill == SystemColors.Highlight ? SystemColors.HighlightText : SystemColors.ControlText;
                 edge = ink;
             }
-            else if (!Enabled) { fill = Ui.DisabledFill; ink = Ui.DisabledInk; edge = Ui.Line; }
+            else if (!Enabled)
+            {
+                fill = quiet ? Color.Transparent : Ui.DisabledFill;
+                ink = Ui.DisabledInk;
+                edge = Ui.Line;
+            }
+            else if (stopping)
+            {
+                fill = Ui.StopSurface;
+                ink = Ui.StopInk;
+                edge = hover || pressed ? ink : fill;
+            }
             else if (tone == ButtonTone.Primary)
             {
                 fill = pressed ? Ui.AccentPressed : hover ? Ui.AccentHover : Ui.Accent;
@@ -215,51 +285,34 @@ namespace Shiyi
             }
             else
             {
-                bool plain = nav || tone == ButtonTone.Quiet;
-                fill = pressed || current ? Ui.Selected : hover ? Ui.ResultBand : plain ? Color.Transparent : Ui.Sheet;
-                ink = current || tone == ButtonTone.Quiet ? Ui.Accent : Ui.Ink;
-                edge = plain ? fill : Ui.ControlLine;
+                bool plain = nav || quiet;
+                fill = pressed || current ? Ui.Selected : hover ? Ui.ResultBand : plain && !Outlined ? Color.Transparent : Ui.Sheet;
+                ink = current || hover ? Ui.Accent : quiet ? Ui.Muted : Ui.Ink;
+                edge = Outlined ? Ui.Line : plain ? fill : Ui.ControlLine;
             }
             var g = e.Graphics;
             g.Clear(parent);
-            if (nav && Parent?.BackgroundImage is Image paper && !SystemInformation.HighContrast)
-            {
-                using (var brush = new TextureBrush(paper))
-                {
-                    brush.TranslateTransform(-Left, -Top);
-                    g.FillRectangle(brush, ClientRectangle);
-                }
-            }
             if (Width < 4 || Height < 4) return;
             if (fill.A != 0)
-            {
-                var r = new RectangleF(0.6f, 0.6f, Width - 1.2f, Height - 1.2f);
-                float d = Math.Min(Px(12), Math.Min(r.Width, r.Height));
-                using (var path = new GraphicsPath())
-                using (var brush = new SolidBrush(fill))
-                using (var pen = new Pen(edge))
-                {
-                    path.AddArc(r.Left, r.Top, d, d, 180, 90);
-                    path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-                    path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-                    path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
-                    path.CloseFigure();
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.FillPath(brush, path);
-                    g.DrawPath(pen, path);
-                }
-            }
+                Ui.DrawSurface(g, ClientSize, fill, edge, Px(tone == ButtonTone.Icon ? 18 : 8));
             if (nav && current)
                 using (var marker = new SolidBrush(SystemInformation.HighContrast ? ink : Ui.Accent))
                     g.FillRectangle(marker, Px(2), Height / 4, Px(3), Height / 2);
-            int labelWidth = TextRenderer.MeasureText(g, Text, Font, Size.Empty, Flags).Width;
+            int labelWidth = iconOnly ? 0 : TextRenderer.MeasureText(g, Text, Font, Size.Empty, Flags).Width;
             int icon = glyph == null ? 0 : Px(22);
             int left = nav ? Px(13) : Math.Max(Px(4), (Width - labelWidth - icon) / 2);
             var draw = Flags | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
-            if (glyph != null)
-                TextRenderer.DrawText(g, Text == "停止朗读" || Text == "结束录音" ? "\uE71A" : glyph, Ui.Symbols,
-                    new Rectangle(left, 0, icon, Height), ink, draw);
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(left + icon, 0, Math.Max(1, Width - left - icon - Px(3)), Height), ink, draw);
+            if (stopping)
+            {
+                int side = Px(11);
+                using (var brush = new SolidBrush(ink))
+                    g.FillRectangle(brush, left + (icon - side) / 2, (Height - side) / 2, side, side);
+            }
+            else if (glyph != null)
+                TextRenderer.DrawText(g, glyph, Ui.Symbols,
+                    new Rectangle(left, 0, icon, Height), ink, iconOnly ? draw | TextFormatFlags.HorizontalCenter : draw);
+            if (!iconOnly)
+                TextRenderer.DrawText(g, Text, Font, new Rectangle(left + icon, 0, Math.Max(1, Width - left - icon - Px(3)), Height), ink, draw);
             if (Focused && ShowFocusCues)
                 ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -Px(4), -Px(4)), ink, fill.A == 0 ? parent : fill);
         }

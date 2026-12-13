@@ -3,7 +3,7 @@
     <OutputType>WinExe</OutputType>
     <AssemblyName>Shiyi</AssemblyName>
     <RootNamespace>Shiyi</RootNamespace>
-    <Version>0.1.5</Version>
+    <Version>0.1.7</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Shiyi.ico</ApplicationIcon>
     <KitsDir>$(MSBuildProgramFiles32)\Windows Kits\10\UnionMetadata</KitsDir>

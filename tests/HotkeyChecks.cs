@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.Win32;
 using Shiyi;
 
@@ -99,7 +98,7 @@ internal static partial class DesktopChecks
                     Desktop.PostMessage(shell, 0x0312, (IntPtr)1, (IntPtr)HotkeyWindow.MessageKeys(HotkeyWindow.Parse(effective["Open"])));
                     Until(() => { main = MainWindow(app.Process.Id); return IsWindowVisible(main); }, "assigned key routed to release editor");
                     FindEditor(main, out var input, out var output, out var translate);
-                    SendMessage(input, 0x000C, IntPtr.Zero, new StringBuilder("Good morning."));
+                    ReplaceInput(input, "Good morning.");
                     Desktop.PostMessage(translate, 0x00f5, IntPtr.Zero, IntPtr.Zero);
                     Until(() => Value(output) == "测试译文", "released editor translated input");
                     Checks.Require(File.ReadAllText(Path.Combine(root, "last-hotkey.txt")).Contains(effective["Open"]), "received key trace and translated result");

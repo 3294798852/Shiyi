@@ -16,20 +16,63 @@ namespace Shiyi
     {
         internal Action PastePicture;
         [DllImport("user32")] private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, IntPtr l);
+        [DllImport("user32")] private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, ref TextRect rect);
         [DllImport("user32")] private static extern bool ShowScrollBar(IntPtr window, int bar, bool show);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TextRect
+        {
+            public int Left, Top, Right, Bottom;
+        }
         private bool? scrollVisible;
-        private void FitScrollBar()
+        private bool empty = true;
+        private int lineHeight;
+        private TextRect FormattingRect()
+        {
+            var rect = new TextRect();
+            SendMessage(Handle, 0x00b2, IntPtr.Zero, ref rect); // EM_GETRECT includes native EDIT margins.
+            return rect;
+        }
+        private void FitScrollBar(bool resized = false)
         {
             if (!IsHandleCreated || !Multiline || ClientSize.Height < 1) return;
             int lines = (int)SendMessage(Handle, 0x00ba, IntPtr.Zero, IntPtr.Zero); // EM_GETLINECOUNT includes wrapped lines.
-            bool needed = lines > Math.Max(1, (int)(ClientSize.Height / Font.GetHeight(DeviceDpi)));
-            if (scrollVisible == needed) return;
-            scrollVisible = needed;
-            ShowScrollBar(Handle, 1, needed);
+            // EDIT rounds its line spacing differently from Font.GetHeight, especially at 150% scale.
+            if (lineHeight <= 0 && lines > 1)
+            {
+                int next = GetFirstCharIndexFromLine(1);
+                if (next > 0 && next < TextLength)
+                    lineHeight = GetPositionFromCharIndex(next).Y - GetPositionFromCharIndex(0).Y;
+            }
+            int pitch = lineHeight > 0 ? lineHeight : (int)Math.Ceiling(Font.GetHeight(DeviceDpi));
+            int capacity = Math.Max(1, ClientSize.Height / pitch);
+            bool needed = lines > capacity;
+            if (scrollVisible == needed && !resized) return;
+            if (scrollVisible != needed)
+            {
+                scrollVisible = needed;
+                ShowScrollBar(Handle, 1, needed);
+            }
+            if (needed)
+            {
+                var rect = FormattingRect();
+                rect.Bottom = rect.Top + capacity * pitch;
+                SendMessage(Handle, 0x00b4, IntPtr.Zero, ref rect); // EM_SETRECTNP: show only complete lines.
+            }
         }
-        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); scrollVisible = null; FitScrollBar(); }
-        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); FitScrollBar(); }
-        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); FitScrollBar(); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); scrollVisible = null; lineHeight = 0; FitScrollBar(); }
+        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); lineHeight = 0; FitScrollBar(true); }
+        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); FitScrollBar(true); }
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            FitScrollBar();
+            bool nowEmpty = TextLength == 0;
+            if (empty != nowEmpty)
+            {
+                empty = nowEmpty;
+                Invalidate(); // Native edits may repaint only the changed characters.
+            }
+        }
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == 0x0302 && PastePicture != null && Desktop.ClipboardHasPicture())
@@ -38,17 +81,52 @@ namespace Shiyi
                 return;
             }
             base.WndProc(ref m);
+            // Native multiline EDIT controls do not support EM_SETCUEBANNER. Never insert the hint into the text.
+            if ((m.Msg == 0x000F || m.Msg == 0x0318) && TextLength == 0 && IsHandleCreated)
+            {
+                var rect = FormattingRect();
+                int start = rect.Left + SystemInformation.CaretWidth + DeviceDpi / 48;
+                var bounds = Rectangle.FromLTRB(start, rect.Top, rect.Right, rect.Bottom);
+                using (var g = m.WParam == IntPtr.Zero ? CreateGraphics() : Graphics.FromHdc(m.WParam))
+                    TextRenderer.DrawText(g, ReadOnly ? "译文" : "输入文字或粘贴图片", Font, bounds,
+                        SystemInformation.HighContrast ? SystemColors.GrayText : Ui.DisabledInk,
+                        TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+            }
+        }
+    }
+
+    internal sealed class ReadingPane : TableLayoutPanel
+    {
+        private readonly TextBox editor;
+        private readonly bool source;
+        internal ReadingPane(TextBox editor, bool source)
+        {
+            this.editor = editor;
+            this.source = source;
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+            editor.GotFocus += (s, e) => Invalidate();
+            editor.LostFocus += (s, e) => Invalidate();
+            MouseDown += (s, e) => editor.Focus();
+        }
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            base.OnPaintBackground(e);
+            var edge = editor.Focused ? Ui.ControlLine : source ? Ui.Line : Ui.ResultBand;
+            Ui.DrawSurface(e.Graphics, ClientSize, editor.BackColor, edge, DeviceDpi / 7);
         }
     }
 
     internal sealed class MainWindow : Form
     {
         private readonly DesktopApp app;
-        private readonly EntryBox input = new EntryBox();
-        private readonly TextBox output = new EntryBox();
-        private readonly ComboBox source = Ui.Combo(), target = Ui.Combo();
+        internal Action<Graphics, Rectangle> CopyScreen = CaptureOverlay.CopyScreen;
+        private readonly EntryBox input = new EntryBox(), output = new EntryBox();
+        private readonly LanguageBox source = new LanguageBox(), target = new LanguageBox();
+        private readonly ToolTip tips = new ToolTip();
         private readonly CheckBox context = new CheckBox { Text = "衔接上下文", AutoSize = true };
-        private readonly Label status = Ui.Label("就绪", Ui.Small), provider = Ui.Label("", Ui.Small), srcLabel = Ui.Label("原文"), dstLabel = Ui.Label("译文");
+        private readonly Label status = Ui.Label("", Ui.Small), provider = Ui.Label("", Ui.Small);
+        private readonly Label shortcut = Ui.Label("Ctrl + Enter", Ui.Small);
         private readonly Button cancel, record, clearContext;
         private UiOperation active;
         private Button sourceSpeech, targetSpeech, reading;
@@ -78,99 +156,78 @@ namespace Shiyi
             BackColor = Ui.Paper;
             ForeColor = Ui.Ink;
             KeyPreview = true;
-            var main = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, RowCount = 5, ColumnCount = 1 };
+            var main = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, Padding = new Padding(16, 0, 16, 0), RowCount = 3, ColumnCount = 1
+            };
             main.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            main.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            main.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            main.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
             main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            main.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            main.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            main.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));
             Controls.Add(main);
-            var header = Ui.Row();
-            Ui.PaperBand(header, app.PaperGrain, DockStyle.Bottom);
-            header.Padding = new Padding(20, 10, 14, 10);
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var brand = Ui.Flow();
-            var mark = new Label { Text = "文", TextAlign = ContentAlignment.MiddleCenter, Font = Ui.Section,
-                ForeColor = Ui.Clay, BackColor = Ui.Sheet, Size = new Size(30, 30), Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 9, 0) };
-            mark.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, mark.ClientRectangle, Ui.Clay, ButtonBorderStyle.Solid);
-            var name = Ui.Label("拾译", Ui.Title);
-            name.Margin = Padding.Empty;
-            brand.Controls.Add(mark);
-            brand.Controls.Add(name);
-            header.Controls.Add(brand, 0, 0);
-            var account = Ui.Flow();
-            provider.ForeColor = Ui.Muted;
-            provider.Margin = new Padding(0, 0, 12, 0);
-            provider.AccessibleName = "当前翻译引擎";
-            account.Controls.Add(provider);
-            account.Controls.Add(Ui.Button("设置", Settings, glyph: "\uE713"));
-            header.Controls.Add(account, 1, 0);
-            main.Controls.Add(header, 0, 0);
-            var language = Ui.Row();
-            language.Margin = new Padding(20, 12, 14, 10);
-            language.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            language.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var selectors = Ui.Flow();
-            source.Width = 119;
-            target.Width = 125;
-            source.AccessibleName = "源语言";
-            target.AccessibleName = "目标语言";
-            selectors.Controls.Add(Ui.Label("源语言", Ui.Small));
-            selectors.Controls.Add(source);
-            var swap = Ui.Button("互换", Swap, glyph: "\uE8AB", tone: ButtonTone.Quiet);
-            swap.Margin = new Padding(7, 0, 10, 0);
-            selectors.Controls.Add(swap);
-            selectors.Controls.Add(Ui.Label("目标语言", Ui.Small));
-            selectors.Controls.Add(target);
-            language.Controls.Add(selectors, 0, 0);
-            var history = Ui.Flow();
-            context.Anchor = AnchorStyles.Left;
-            context.Font = Ui.Small;
-            clearContext = Ui.Button("清空前文", () => { session = new Conversation(); Status("已清空本次会话前文"); });
-            history.Controls.Add(context);
-            history.Controls.Add(clearContext);
-            language.Controls.Add(history, 1, 0);
-            main.Controls.Add(language, 0, 1);
+            main.Controls.Add(DirectionBar(), 0, 0);
+
             var panes = Ui.Row();
             panes.AutoSize = false;
-            panes.Margin = new Padding(20, 0, 20, 0);
             panes.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             panes.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            record = Ui.Button("录音", Record, glyph: "\uE720", tone: ButtonTone.Quiet);
             panes.Controls.Add(Pane(true), 0, 0);
             panes.Controls.Add(Pane(false), 1, 0);
-            main.Controls.Add(panes, 0, 2);
-            var actions = Ui.Row();
-            actions.Margin = new Padding(20, 12, 14, 0);
-            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var tools = Ui.Flow();
-            tools.Controls.Add(Ui.Button("粘贴翻译", ClipboardAction, glyph: "\uE77F"));
-            tools.Controls.Add(Ui.Button("截图", () => CaptureRegion("主窗口/Capture"), glyph: "\uE722"));
-            tools.Controls.Add(Ui.Button("打开文件", OpenFile, glyph: "\uE8E5"));
-            record = Ui.Button("录音", Record, glyph: "\uE720");
-            tools.Controls.Add(record);
-            actions.Controls.Add(tools, 0, 0);
-            var primary = Ui.Flow();
-            cancel = Ui.Button("取消", () => { Cancel(); Status("已取消"); });
-            cancel.Enabled = false;
-            primary.Controls.Add(cancel);
-            primary.Controls.Add(Ui.Button("翻译  Ctrl+Enter", TranslateInput, true, "\uE72A"));
-            actions.Controls.Add(primary, 1, 0);
-            main.Controls.Add(actions, 0, 3);
-            status.AutoSize = true;
-            status.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            status.Margin = new Padding(21, 4, 20, 9);
+            main.Controls.Add(panes, 0, 1);
+
+            var footer = Ui.Row();
+            footer.AutoSize = false;
+            footer.Padding = new Padding(5, 0, 0, 0);
+            footer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            footer.ColumnCount = 3;
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            provider.ForeColor = Ui.Muted;
+            provider.Margin = new Padding(0, 0, 16, 0);
+            provider.AccessibleName = "当前翻译引擎";
+            footer.Controls.Add(provider, 0, 0);
+            status.AutoSize = false;
+            status.Dock = DockStyle.Fill;
+            status.Margin = new Padding(0, 0, 6, 0);
             status.ForeColor = Ui.Muted;
             status.AutoEllipsis = true;
+            status.UseMnemonic = false;
             status.AccessibleName = "任务状态";
-            main.Controls.Add(status, 0, 4);
+            footer.Controls.Add(status, 1, 0);
+
+            var actions = Ui.Flow();
+            context.Anchor = AnchorStyles.Left;
+            context.Font = Ui.Small;
+            context.Margin = new Padding(0, 0, 10, 0);
+            clearContext = Ui.Button("清空前文", () => { session = new Conversation(); Status("已清空本次会话前文"); }, tone: ButtonTone.Quiet);
+            actions.Controls.Add(context);
+            actions.Controls.Add(clearContext);
+            cancel = Ui.Button("取消", Cancel);
+            cancel.Visible = false;
+            actions.Controls.Add(cancel);
+            shortcut.ForeColor = Ui.Muted;
+            shortcut.Margin = new Padding(8, 0, 6, 0);
+            actions.Controls.Add(shortcut);
+            var translate = Ui.Button("翻译", TranslateInput, true, "\uE72A");
+            translate.AccessibleDescription = "Ctrl+Enter";
+            translate.Margin = new Padding(6, 0, 0, 0);
+            actions.Controls.Add(translate);
+            footer.Controls.Add(actions, 2, 0);
+            main.Controls.Add(footer, 0, 2);
+            Disposed += (s, e) => tips.Dispose();
             source.SelectedIndexChanged += (s, e) => ChangeLanguage();
             target.SelectedIndexChanged += (s, e) => ChangeLanguage();
             context.CheckedChanged += (s, e) => ChangeLanguage();
             input.PastePicture = ClipboardAction;
-            input.TextChanged += (s, e) => { if (!assigning) { Cancel(); last = null; output.Clear(); srcLabel.Text = "原文"; dstLabel.Text = "译文"; Status("就绪"); } };
+            input.TextChanged += (s, e) =>
+            {
+                if (assigning) return;
+                Cancel();
+                if (last != null) DisplayResult(null);
+                Status("");
+            };
             foreach (Control control in new Control[] { this, input, output })
             {
                 control.AllowDrop = true;
@@ -194,49 +251,47 @@ namespace Shiyi
             ApplyOptions();
             ResumeLayout(true);
         }
+        private Control DirectionBar()
+        {
+            var bar = Ui.Row();
+            bar.ColumnCount = 3;
+            bar.AutoSize = false;
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            source.AccessibleName = "源语言";
+            source.Margin = new Padding(12, 12, 0, 0);
+            bar.Controls.Add(source, 0, 0);
+            var swap = Ui.Button("互换", Swap, glyph: "\uE8AB", tone: ButtonTone.Icon);
+            swap.Outlined = true;
+            swap.Margin = Padding.Empty;
+            tips.SetToolTip(swap, "互换语言和文本");
+            bar.Controls.Add(swap, 1, 0);
+            var right = Ui.Row();
+            right.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            right.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            target.AccessibleName = "目标语言";
+            target.Margin = new Padding(0, 12, 0, 0);
+            target.ForeColor = Ui.AccentHover;
+            right.Controls.Add(target, 0, 0);
+            var settings = Ui.Button("设置", Settings, glyph: "\uE713", tone: ButtonTone.Quiet);
+            settings.Margin = Padding.Empty;
+            right.Controls.Add(settings, 1, 0);
+            bar.Controls.Add(right, 2, 0);
+            return bar;
+        }
         private Control Pane(bool left)
         {
-            var frame = new Panel
+            var box = left ? input : output;
+            var panel = new ReadingPane(box, left)
             {
-                Dock = DockStyle.Fill, Padding = new Padding(1), BackColor = Ui.Line,
-                Margin = left ? new Padding(0, 0, 6, 0) : new Padding(6, 0, 0, 0)
-            };
-            var panel = new TableLayoutPanel
-            {
-                BackColor = left ? Ui.Sheet : Ui.ResultSheet,
                 Dock = DockStyle.Fill,
-                Padding = Padding.Empty,
-                ColumnCount = 1,
-                RowCount = 2,
-                Margin = Padding.Empty
+                Margin = left ? new Padding(0, 0, 6, 0) : new Padding(6, 0, 0, 0),
+                ColumnCount = 1, RowCount = 2
             };
-            frame.Controls.Add(panel);
             panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var head = Ui.Row();
-            head.BackColor = left ? Ui.SourceBand : Ui.ResultBand;
-            Ui.AddRule(head, DockStyle.Bottom);
-            head.Padding = new Padding(13, 5, 4, 5);
-            head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var title = left ? srcLabel : dstLabel;
-            title.Font = Ui.Section;
-            title.ForeColor = left ? Ui.Ink : Ui.Accent;
-            title.AutoSize = true;
-            title.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            title.AutoEllipsis = true;
-            title.Margin = Padding.Empty;
-            head.Controls.Add(title, 0, 0);
-            var buttons = Ui.Flow();
-            if (!left)
-                buttons.Controls.Add(Ui.Button("复制", CopyOutput, glyph: "\uE8C8", tone: ButtonTone.Quiet));
-            var speech = Ui.Button("朗读", () => Speak(left), glyph: "\uE767", tone: ButtonTone.Quiet);
-            if (left) sourceSpeech = speech; else targetSpeech = speech;
-            buttons.Controls.Add(speech);
-            head.Controls.Add(buttons, 1, 0);
-            panel.Controls.Add(head, 0, 0);
-            TextBox box = left ? (TextBox)input : output;
+            panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             box.Multiline = true;
             box.AcceptsReturn = true;
             box.ReadOnly = !left;
@@ -244,14 +299,62 @@ namespace Shiyi
             box.BorderStyle = BorderStyle.None;
             box.Dock = DockStyle.Fill;
             box.Font = Ui.Editor;
-            box.ForeColor = Ui.Ink;
-            box.BackColor = panel.BackColor;
+            box.ForeColor = left ? Ui.Ink : Ui.ResultInk;
+            box.BackColor = left ? Ui.Sheet : Ui.ResultSheet;
             box.ScrollBars = ScrollBars.Vertical;
-            box.Margin = new Padding(15, 13, 6, 13);
+            box.Margin = new Padding(20, 18, 16, 8);
             box.Name = left ? "SourceText" : "TranslatedText";
             box.AccessibleName = left ? "原文输入" : "译文结果";
-            panel.Controls.Add(box, 0, 1);
-            return frame;
+            panel.Controls.Add(box, 0, 0);
+
+            var tools = Ui.Row();
+            tools.BackColor = box.BackColor;
+            tools.Margin = new Padding(8, 0, 8, 10);
+            tools.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            tools.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var speech = Ui.Button("朗读", () => Speak(left), glyph: "\uE767", tone: ButtonTone.Quiet);
+            speech.Margin = Padding.Empty;
+            if (left) sourceSpeech = speech; else targetSpeech = speech;
+            string name = left ? "朗读原文" : "朗读译文";
+            speech.AccessibleName = name;
+            tips.SetToolTip(speech, name);
+            speech.TextChanged += (s, e) =>
+            {
+                speech.AccessibleName = speech.Text == "朗读" ? name : speech.Text;
+                tips.SetToolTip(speech, speech.AccessibleName);
+            };
+            tools.Controls.Add(speech, 0, 0);
+
+            var actions = Ui.Flow();
+            if (left)
+            {
+                var paste = Ui.Button("粘贴", ClipboardAction, glyph: "\uE77F", tone: ButtonTone.Quiet);
+                tips.SetToolTip(paste, "粘贴并翻译剪贴板中的文字或图片");
+                actions.Controls.Add(paste);
+                actions.Controls.Add(Ui.Button("截图", () => CaptureRegion("主窗口/Capture"), glyph: "\uE722", tone: ButtonTone.Quiet));
+                var file = Ui.Button("文件", OpenFile, glyph: "\uE8E5", tone: ButtonTone.Quiet);
+                tips.SetToolTip(file, "打开文件  Ctrl+O");
+                actions.Controls.Add(file);
+                actions.Controls.Add(record);
+            }
+            else
+            {
+                var copy = Ui.Button("复制译文", CopyOutput, glyph: "\uE8C8", tone: ButtonTone.Quiet);
+                copy.Enabled = false;
+                box.TextChanged += (s, e) => copy.Enabled = box.TextLength > 0;
+                actions.Controls.Add(copy);
+            }
+            foreach (Control action in actions.Controls) action.Margin = Padding.Empty;
+            tools.Controls.Add(actions, 1, 0);
+            panel.Controls.Add(tools, 0, 1);
+            return panel;
+        }
+        private void DisplayResult(Result result)
+        {
+            last = result;
+            output.Text = result?.Text ?? "";
+            source.Resolved = result?.From;
+            target.Resolved = result?.To;
         }
         internal void Status(string text)
         {
@@ -295,6 +398,7 @@ namespace Shiyi
             if (binding)
                 return;
             Cancel();
+            Status("");
             var options = app.Options.Copy();
             options.Source = Ui.Id(source);
             options.Target = Ui.Id(target);
@@ -302,10 +406,7 @@ namespace Shiyi
                 options.UseContext = context.Checked;
             TryUi(() => app.Save(options));
             session = new Conversation();
-            last = null;
-            output.Clear();
-            srcLabel.Text = "原文";
-            dstLabel.Text = "译文";
+            DisplayResult(null);
             ApplyOptions();
         }
         private void Swap()
@@ -325,13 +426,10 @@ namespace Shiyi
                 if (translated.Length > 0)
                 {
                     SetInput(translated);
-                    output.Text = old;
-                    last = new Result { From = to, To = from, Text = old };
-                    srcLabel.Text = "原文 · " + Languages.Name(to);
-                    dstLabel.Text = "译文 · " + Languages.Name(from);
+                    DisplayResult(new Result { From = to, To = from, Text = old });
                 }
                 else
-                    last = null;
+                    DisplayResult(null);
                 Status("已交换语言方向");
             });
         }
@@ -403,25 +501,26 @@ namespace Shiyi
             try
             {
                 input.Text = value;
-                output.Clear();
-                last = null;
-                srcLabel.Text = "原文";
-                dstLabel.Text = "译文";
+                DisplayResult(null);
             }
             finally { assigning = false; }
         }
         private void Cancel()
         {
             var old = active;
+            if (old == null) return;
             active = null;
-            old?.Cancel();
+            old.Cancel();
+            EndActivity();
+            Status("已取消");
+        }
+        private void EndActivity()
+        {
             stopRecord = null;
             SetReading(null);
-            if (record != null)
-                record.Text = "录音";
-            if (cancel != null)
-                cancel.Enabled = false;
-            if (old != null) Status("已取消");
+            record.Text = "录音";
+            cancel.Visible = false;
+            shortcut.Visible = true;
         }
         private void SetReading(Button button)
         {
@@ -437,7 +536,8 @@ namespace Shiyi
             active = mine;
             SetReading(speech);
             activeJobs++;
-            cancel.Enabled = true;
+            shortcut.Visible = false;
+            cancel.Visible = true;
             Status(phase);
             try
             {
@@ -453,13 +553,7 @@ namespace Shiyi
                 if (active == mine)
                 {
                     active = null;
-                    stopRecord = null;
-                    if (!shuttingDown)
-                    {
-                        SetReading(null);
-                        cancel.Enabled = false;
-                        record.Text = "录音";
-                    }
+                    if (!shuttingDown) EndActivity();
                 }
                 await mine.Finish(app.Store);
                 activeJobs--;
@@ -474,10 +568,7 @@ namespace Shiyi
             var sw = Stopwatch.StartNew();
             var result = await Task.Run(() => app.Translator.Translate(text, o, scope, job.Worker, job.Request), job.Worker);
             job.Request.ThrowIfCancellationRequested();
-            last = result;
-            output.Text = result.Text;
-            srcLabel.Text = "原文 · " + Languages.Name(result.From);
-            dstLabel.Text = "译文 · " + Languages.Name(result.To);
+            DisplayResult(result);
             Status($"翻译完成　{sw.Elapsed.TotalSeconds:F2} 秒");
         }
         private void TranslateInput() => _ = Run("正在翻译…", Translate);
@@ -550,10 +641,9 @@ namespace Shiyi
             Cancel();
             bool restore = Visible;
             overlay = true;
-            Hide();
             try
             {
-                var image = CaptureOverlay.Pick(this, window => app.WindowPresented(entry, window));
+                var image = CaptureOverlay.Pick(this, CopyScreen, window => app.WindowPresented(entry, window));
                 if (image != null)
                 {
                     Present();
@@ -678,7 +768,13 @@ namespace Shiyi
             }
             string text = left ? input.Text : output.Text;
             if (string.IsNullOrWhiteSpace(text))
+            {
+                string message = left ? "请输入要朗读的原文" : "翻译后即可朗读译文";
+                if (active == null) Status(message);
+                else tips.Show(message, button, 0, button.Height, 2000);
+                if (left) input.Focus();
                 return;
+            }
             _ = Run("正在合成语音…", (o, t) => ReadOut(text, left ? (last?.From ?? (o.Source == "auto" ? null : o.Source)) : last?.To, o, t), button);
         }
         private void Settings() => Settings(false, "主窗口/Settings");
@@ -738,6 +834,8 @@ namespace Shiyi
             }
             if (key == Keys.Escape)
             {
+                if (source.DroppedDown || target.DroppedDown)
+                    return base.ProcessCmdKey(ref msg, key);
                 if (active != null)
                 {
                     Cancel();

@@ -72,6 +72,12 @@ internal static partial class DesktopChecks
         SendMessage(control, 0x000D, (IntPtr)text.Capacity, text);
         return text.ToString();
     }
+    private static void ReplaceInput(IntPtr input, string text)
+    {
+        // WM_SETTEXT skips EN_CHANGE on a multiline EDIT. Replace the selection as an edit.
+        SendMessageTimeout(input, 0x00b1, IntPtr.Zero, (IntPtr)(-1), 2, 1000, out _); // EM_SETSEL
+        SendMessage(input, 0x00c2, IntPtr.Zero, new StringBuilder(text)); // EM_REPLACESEL
+    }
     private static void FindEditor(IntPtr main, out IntPtr input, out IntPtr output, out IntPtr translate)
     {
         IntPtr source = IntPtr.Zero, result = IntPtr.Zero, button = IntPtr.Zero;
@@ -86,7 +92,7 @@ internal static partial class DesktopChecks
                 else
                     source = h;
             }
-            if (type.ToString().IndexOf(".BUTTON.", StringComparison.OrdinalIgnoreCase) >= 0 && Value(h).Contains("Ctrl+Enter"))
+            if (type.ToString().IndexOf(".BUTTON.", StringComparison.OrdinalIgnoreCase) >= 0 && Value(h) == "翻译")
                 button = h;
             return true;
         }, IntPtr.Zero);
@@ -194,7 +200,7 @@ internal static partial class DesktopChecks
                     Open();
                     Settle();
                     Checks.Require(Changes().Length == 0 && IsWindowVisible(window), "open while visible: zero shows and zero hides");
-                    SendMessage(input, 0x000C, IntPtr.Zero, new StringBuilder("Good morning."));
+                    ReplaceInput(input, "Good morning.");
                     var translateTime = Stopwatch.StartNew();
                     Desktop.PostMessage(translate, 0x00f5, IntPtr.Zero, IntPtr.Zero);
                     Until(() => Value(output) == "测试译文", "translation via release editor");

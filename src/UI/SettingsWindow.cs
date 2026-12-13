@@ -162,9 +162,8 @@ namespace Shiyi
             shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             Controls.Add(shell);
             var rail = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10, 13, 10, 0), Margin = Padding.Empty };
-            Ui.PaperBand(rail, app.PaperGrain, DockStyle.Right);
-            navigation.BackgroundImage = app.PaperGrain;
-            navigation.BackgroundImageLayout = ImageLayout.Tile;
+            rail.BackColor = Ui.Binding;
+            Ui.AddRule(rail, DockStyle.Right);
             var railTitle = Ui.Label("设置", Ui.Title);
             railTitle.Margin = new Padding(9, 2, 0, 16);
             navigation.Controls.Add(railTitle, 0, navigation.RowCount++);

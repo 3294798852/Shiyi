@@ -4,7 +4,6 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Shiyi;
@@ -29,7 +28,7 @@ internal static partial class DesktopChecks
     private static void RestoreEditorAndDialogs(IntPtr window, int pid, Action open, string root)
     {
         FindEditor(window, out var input, out var output, out var translate);
-        SendMessage(input, 0x000c, IntPtr.Zero, new StringBuilder("sensor"));
+        ReplaceInput(input, "sensor");
         Click(translate);
         Until(() => Value(output) == "传感器", "restored editor translates through its real button");
         Desktop.PostMessage(window, 0x0112, (IntPtr)0xf020, IntPtr.Zero); // SC_MINIMIZE
@@ -39,14 +38,32 @@ internal static partial class DesktopChecks
         MoveOutsideDisplays(window);
         open();
         Until(() => OnScreen(window) && IsWindowEnabled(window), "recover offscreen editor");
-        foreach (var pair in new[] { new[] { "设置", "拾译设置" }, new[] { "打开文件", "打开要翻译的文件" } })
+        string report = Path.Combine(root, "last-window.txt");
+        bool Reported(string entry, IntPtr target)
+        {
+            // An ordinary ReadAllText can deny the UI thread's concurrent diagnostic write.
+            try
+            {
+                using (var file = File.Open(report, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var reader = new StreamReader(file))
+                    return reader.ReadToEnd().Contains(entry + " hwnd=" + target + " ");
+            }
+            catch (IOException) { return false; }
+        }
+        foreach (var pair in new[] { new[] { "设置", "拾译设置" }, new[] { "文件", "打开要翻译的文件" } })
         {
             Click(Captions(window, pair[0]).Single());
             IntPtr dialog = IntPtr.Zero;
             Until(() => (dialog = Dialog(pid, pair[1])) != IntPtr.Zero && !IsWindowEnabled(window), pair[1]);
-            MoveOutsideDisplays(dialog);
-            open();
-            try { Until(() => OnScreen(dialog) && IsWindowEnabled(dialog) && !IsWindowEnabled(window), "wake current modal " + pair[1]); }
+            try
+            {
+                if (pair[0] == "设置")
+                    Until(() => Reported("设置", dialog), "settings Shown before moving dialog");
+                MoveOutsideDisplays(dialog);
+                open();
+                Until(() => OnScreen(dialog) && IsWindowEnabled(dialog) && !IsWindowEnabled(window), "wake current modal " + pair[1]);
+                Until(() => Reported("对话框", dialog), "record the current " + pair[1] + " as the input target");
+            }
             catch (TimeoutException)
             {
                 Console.WriteLine($"MODAL main={window} dialog={dialog} owner={GetWindow(dialog, 4)} enabledPopup={GetWindow(window, 6)} mainEnabled={IsWindowEnabled(window)} visible={IsWindowVisible(dialog)} enabled={IsWindowEnabled(dialog)} monitor={MonitorFromWindow(dialog, 0)}");
@@ -54,12 +71,6 @@ internal static partial class DesktopChecks
                     if (File.Exists(Path.Combine(root, file))) Console.WriteLine(File.ReadAllText(Path.Combine(root, file)));
                 throw;
             }
-            string report = Path.Combine(root, "last-window.txt");
-            Until(() =>
-            {
-                try { return File.ReadAllText(report).Contains("对话框 hwnd=" + dialog + " "); }
-                catch (IOException) { return false; }
-            }, "record the current " + pair[1] + " as the input target");
             Checks.Require(OnScreen(dialog), "open targets existing " + pair[1]);
             Desktop.PostMessage(dialog, 0x0010, IntPtr.Zero, IntPtr.Zero);
             Until(() => IsWindowEnabled(window) && Dialog(pid, pair[1]) == IntPtr.Zero, "dialog closed");

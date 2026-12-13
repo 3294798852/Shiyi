@@ -9,6 +9,8 @@ namespace Shiyi
     internal sealed class CaptureOverlay : Form
     {
         [DllImport("dwmapi")] private static extern int DwmFlush();
+        [DllImport("dwmapi")] private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int bytes);
+        private const int DisableTransitions = 3; // DWMWA_TRANSITIONS_FORCEDISABLED
         private readonly Bitmap desktop;
         private Point anchor;
         private Rectangle region;
@@ -55,14 +57,34 @@ namespace Shiyi
                 using (var pen = new Pen(Color.Turquoise, 2))
                     e.Graphics.DrawRectangle(pen, region);
         }
-        internal static Bitmap Pick(IWin32Window owner, Action<IntPtr> presented)
+        private static void HideForCapture(Form owner)
         {
-            DwmFlush();
+            if (!owner.Visible) return;
+            // DwmFlush waits for a present, not the end of a multi-frame fade.
+            IntPtr handle = owner.Handle;
+            int disabled = 1;
+            Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(handle, DisableTransitions, ref disabled, sizeof(int)));
+            try
+            {
+                owner.Hide();
+                Marshal.ThrowExceptionForHR(DwmFlush());
+            }
+            finally
+            {
+                disabled = 0;
+                DwmSetWindowAttribute(handle, DisableTransitions, ref disabled, sizeof(int));
+            }
+        }
+        internal static void CopyScreen(Graphics target, Rectangle bounds) =>
+            target.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
+        internal static Bitmap Pick(Form owner, Action<Graphics, Rectangle> copyScreen, Action<IntPtr> presented)
+        {
+            HideForCapture(owner);
             var bounds = SystemInformation.VirtualScreen;
             using (var screen = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb))
             {
                 using (var g = Graphics.FromImage(screen))
-                    g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
+                    copyScreen(g, bounds);
                 using (var overlay = new CaptureOverlay(screen, bounds, presented))
                     return overlay.ShowDialog(owner) == DialogResult.OK ? screen.Clone(overlay.region, PixelFormat.Format32bppRgb) : null;
             }

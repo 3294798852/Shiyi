@@ -83,8 +83,6 @@ namespace Shiyi
         internal readonly HotkeyWindow Keys;
         internal readonly LoginStartup Login;
         internal readonly Icon Icon;
-        private Bitmap paperGrain;
-        internal Bitmap PaperGrain => paperGrain ?? (paperGrain = Ui.CreatePaperGrain());
         private readonly Transport net;
         private readonly NotifyIcon tray;
         private readonly ToolStripMenuItem shortcuts;
@@ -233,7 +231,6 @@ namespace Shiyi
                 Models.Dispose();
                 net.Dispose();
                 Icon.Dispose();
-                paperGrain?.Dispose();
             }
             base.Dispose(disposing);
         }

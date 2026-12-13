@@ -11,6 +11,7 @@ using Shiyi;
 internal static partial class DesktopChecks
 {
     [DllImport("user32")] private static extern uint GetDpiForWindow(IntPtr handle);
+    [DllImport("user32")] private static extern bool GetCaretPos(out Point point);
     private static IEnumerable<Control> Contents(Control container)
     {
         foreach (Control child in container.Controls)
@@ -83,9 +84,11 @@ internal static partial class DesktopChecks
         {
             var item = items[i];
             if (item is CommandButton)
-                AssertLayout(item.Width >= item.PreferredSize.Width - 2, stage + " button clipped: " + item.Text);
+                AssertLayout(item.Width >= item.PreferredSize.Width - 2, stage + " button clipped: " + item.Text +
+                    " width=" + item.Width + " preferred=" + item.PreferredSize.Width + " available=" + item.Parent.Width);
             if (form is MainWindow || item is CommandButton command && (command.Current || command.Text == "保存" || command.Text == "关闭"))
-                AssertLayout(bounds[i].Size == item.ClientSize, stage + " control outside viewport: " + (item.AccessibleName ?? item.Text));
+                AssertLayout(bounds[i].Size == item.ClientSize, stage + " control outside viewport: " + (item.AccessibleName ?? item.Text)
+                    + " client=" + ScreenBounds(item) + " visible=" + bounds[i] + " parent=" + ScreenBounds(item.Parent));
             if (item is Label label && !label.AutoEllipsis && label.Text.Length > 0)
                 AssertLayout(label.GetPreferredSize(new Size(label.Width, 0)).Height <= label.Height + 1, stage + " label clipped: " + label.Text);
             for (int j = i + 1; j < items.Length; j++)
@@ -129,11 +132,20 @@ internal static partial class DesktopChecks
         string dest = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, logical96 ? "../../../../layout-96" : "../../../../layout"));
         Directory.CreateDirectory(dest);
         var store = new Store(root);
-        var options = new Options { Source = "en", Target = "zh-CN" };
+        var options = new Options();
         foreach (var action in HotkeyWindow.Actions) options.Hotkeys[action] = "";
         const string original = "The meeting has moved to Thursday morning.\r\nPlease bring the latest drawings.";
         const string translated = "会议已改到周四上午。\r\n请带上最新版图纸。";
         options.Terms.Add(new Term { From = "en", Original = original, To = "zh-CN", Translation = translated });
+        var passage = new Term
+        {
+            From = "en", To = "zh-CN",
+            Original = "The riverside path reopens on Saturday. The new footbridge links the library to the old railway station, cutting the walk to ten minutes.\r\n\r\n" +
+                "Cyclists can use the lower path. On market days, please leave your bike at the north entrance and walk across the square.",
+            Translation = "滨河步道将于周六重新开放。新建的人行桥连接图书馆和老火车站，两地之间的步行时间缩短至十分钟。\r\n\r\n" +
+                "骑车的市民可以走下层步道。逢集市开放日，请将自行车停在北门，步行穿过广场。"
+        };
+        options.Terms.Add(passage);
         store.Save(options);
         using (var signal = new EventWaitHandle(false, EventResetMode.AutoReset))
         using (var app = new DesktopApp(store, signal, false, new LoginStartup(Application.ExecutablePath, root, "layout")))
@@ -142,7 +154,7 @@ internal static partial class DesktopChecks
             Exception failure = null;
             main.BeginInvoke((Action)(() =>
             {
-                try { VerifyLayout(main, store, logical96, dest, original, translated); }
+                try { VerifyLayout(main, store, logical96, dest, original, translated, passage); }
                 catch (Exception ex) { failure = ex; }
                 finally { app.Quit(); }
             }));
@@ -151,25 +163,157 @@ internal static partial class DesktopChecks
         }
         return 0;
     }
-    private static void VerifyLayout(MainWindow main, Store store, bool logical96, string dest, string original, string translated)
+    private static void CheckCapture(MainWindow main)
+    {
+        // An inactive desktop has no screen DC. Substitute only the pixel source and exercise the real modal picker.
+        int frames = 0, overlays = 0;
+        bool hidden = true, select = false;
+        var color = Color.FromArgb(33, 93, 168);
+        void DrawFrame(Graphics g, Rectangle bounds)
+        {
+            hidden &= !main.Visible && !IsWindowVisible(main.Handle);
+            frames++;
+            g.Clear(color);
+            main.BeginInvoke((Action)(() =>
+            {
+                var overlay = Application.OpenForms.OfType<CaptureOverlay>().Single();
+                hidden &= !IsWindowVisible(main.Handle);
+                overlays++;
+                if (select)
+                {
+                    Desktop.PostMessage(overlay.Handle, 0x0201, (IntPtr)1, (IntPtr)((20 << 16) | 10));
+                    Desktop.PostMessage(overlay.Handle, 0x0202, IntPtr.Zero, (IntPtr)((50 << 16) | 60));
+                }
+                else Desktop.PostMessage(overlay.Handle, 0x0100, (IntPtr)Keys.Escape, (IntPtr)1);
+            }));
+        }
+        main.CopyScreen = DrawFrame;
+        try
+        {
+            ActionButton(main, "截图").PerformClick();
+            AssertLayout(main.Visible && Field<Label>(main, "任务状态").Text == "已取消截图" && frames == 1 && overlays == 1 && hidden,
+                "button capture should hide before the frame and restore the editor after Escape");
+            CloseToTray(main.Handle);
+            main.Dispatch("Capture", "快捷键/Capture");
+            AssertLayout(!main.Visible && frames == 2 && overlays == 2 && hidden, "capture canceled from tray should stay in tray");
+            main.Dispatch("Open", "打开");
+            select = true;
+            using (var crop = CaptureOverlay.Pick(main, DrawFrame, _ => { }))
+                AssertLayout(hidden && crop != null && crop.Size == new Size(50, 30) && crop.GetPixel(20, 10).ToArgb() == color.ToArgb(),
+                    "selected pixels must come from the unshaded frame");
+            main.Dispatch("Open", "打开");
+            Console.WriteLine("CAPTURE button=restored tray=hidden crop=50x30 source=synthetic");
+        }
+        finally { main.CopyScreen = CaptureOverlay.CopyScreen; }
+    }
+    private static void VerifyLayout(MainWindow main, Store store, bool logical96, string dest, string original, string translated, Term passage)
     {
         AssertLayout(!logical96 || GetDpiForWindow(main.Handle) == 96, "96 DPI fixture is not at 96 DPI");
         var input = (TextBox)Contents(main).Single(c => c.Name == "SourceText");
         var output = (TextBox)Contents(main).Single(c => c.Name == "TranslatedText");
+        var source = Field<LanguageBox>(main, "源语言");
+        var target = Field<LanguageBox>(main, "目标语言");
+        var submit = ActionButton(main, "翻译");
+        var copy = ActionButton(main, "复制译文");
+        AssertLayout(!copy.Enabled && input.TextLength == 0 && output.TextLength == 0, "empty editor contains hint text");
+        input.Focus();
+        var empty = Path.Combine(dest, "empty.png");
+        Preview(main.Handle, empty);
+        if (!GetCaretPos(out var caret)) throw new InvalidOperationException("missing input caret");
+        var origin = main.PointToClient(input.PointToScreen(Point.Empty));
+        using (var bitmap = new Bitmap(empty))
+        {
+            int x = 0;
+            while (x < input.Width && !Enumerable.Range(0, input.Font.Height).Any(y =>
+                (x < caret.X || x >= caret.X + SystemInformation.CaretWidth) && bitmap.GetPixel(origin.X + x, origin.Y + y).GetBrightness() < 0.7f)) x++;
+            Console.WriteLine($"HINT dpi={input.DeviceDpi} caret={caret} firstInk={x} gap={x-caret.X} caretWidth={SystemInformation.CaretWidth}");
+            AssertLayout(x > caret.X + SystemInformation.CaretWidth && x < input.Font.Height, "input hint must start just after the caret");
+        }
+        var speech = Field<Button>(main, "朗读原文");
+        if (!SystemInformation.HighContrast)
+        {
+            // Inspect on the UI thread before the inactive desktop reports a mouse leave.
+            using (var buttonImage = new Bitmap(speech.Width, speech.Height))
+            {
+                int FillAfter(uint message, int key, int point)
+                {
+                    SendMessageTimeout(speech.Handle, message, (IntPtr)key, (IntPtr)point, 2, 1000, out _);
+                    speech.DrawToBitmap(buttonImage, speech.ClientRectangle);
+                    return buttonImage.GetPixel(speech.Width / 2, 4).ToArgb();
+                }
+                int hover = FillAfter(0x0200, 0, 0x000a000a);
+                int pressed = FillAfter(0x0100, (int)Keys.Space, 1);
+                Desktop.PostMessage(speech.Handle, 0x0101, (IntPtr)Keys.Space, (IntPtr)1);
+                Desktop.PostMessage(speech.Handle, 0x02a3, IntPtr.Zero, IntPtr.Zero);
+                Checks.Require(hover == Ui.ResultBand.ToArgb() && pressed == Ui.Selected.ToArgb(),
+                    $"empty speech button hover and press colors {hover:x8} {pressed:x8}");
+                Settle();
+            }
+        }
+        if (!logical96) CheckCapture(main);
         input.Text = original;
-        Contents(main).OfType<Button>().Single(b => b.Text.Contains("Ctrl+Enter")).PerformClick();
+        submit.PerformClick();
         Until(() => output.Text == translated, "layout sample translated");
-        Describe(main, "editor");
         Preview(main.Handle, Path.Combine(dest, "main.png"));
+        Describe(main, "editor");
+        AssertLayout(copy.Enabled && source.Resolved == "en" && target.Resolved == "zh-CN"
+            && Ui.Id(source) == "auto" && Ui.Id(target) == "pair", "automatic language selection and result");
+        var first = main.PointToClient(input.PointToScreen(Point.Empty));
+        var second = main.PointToClient(output.PointToScreen(Point.Empty));
+        Console.WriteLine($"READING y={first.Y} height={input.ClientSize.Height} window={main.ClientSize.Height} font={input.Font.SizeInPoints:F1}");
+        AssertLayout(first.Y == second.Y && input.Height == output.Height && first.Y * 5 <= main.ClientSize.Height,
+            "first lines must align in top fifth of editor");
+        AssertLayout(input.Height * 5 >= main.ClientSize.Height * 3 && input.Font.SizeInPoints >= 16 && input.Font.Equals(output.Font),
+            "editor text area or font too small");
+        AssertLayout(source.Width >= source.DeviceDpi * 3 / 2 && target.Width >= target.DeviceDpi * 3 / 2,
+            "language selector shrank during DPI scaling");
+        input.Text = passage.Original;
+        submit.PerformClick();
+        Until(() => output.Text == passage.Translation, "translated paragraphs");
+        Preview(main.Handle, Path.Combine(dest, "passage.png"));
         main.Size = main.MinimumSize;
         Settle();
+        Preview(main.Handle, Path.Combine(dest, "minimum.png"));
+        foreach (var editor in new[] { input, output })
+        {
+            editor.Select(editor.TextLength, 0);
+            editor.ScrollToCaret();
+            int lastY = editor.GetPositionFromCharIndex(editor.TextLength - 1).Y;
+            AssertLayout(lastY >= 0 && lastY < editor.ClientSize.Height, "last line out of reach: " + editor.Name);
+        }
+        input.Text = original;
         Describe(main, "editor-min");
         bool HasBar() => (GetWindowLong(input.Handle, -16) & 0x200000) != 0;
         AssertLayout(!HasBar(), "short text has a vertical scrollbar");
         input.Text = string.Concat(Enumerable.Repeat("long wrapped lines ", 400));
+        AssertLayout(!copy.Enabled && source.Resolved == null && target.Resolved == null, "editing kept the last result");
         AssertLayout(HasBar(), "long wrapped text cannot scroll");
+        Preview(main.Handle, Path.Combine(dest, "long.png"));
         input.Text = original;
         AssertLayout(!HasBar(), "vertical scrollbar stayed after shorter text");
+        source.Focus();
+        source.DroppedDown = true;
+        AssertLayout(source.DroppedDown, "source language menu did not open");
+        Desktop.PostMessage(source.Handle, 0x0100, (IntPtr)Keys.Down, (IntPtr)1);
+        Desktop.PostMessage(source.Handle, 0x0100, (IntPtr)Keys.Enter, (IntPtr)1);
+        Until(() => !source.DroppedDown && Ui.Id(source) == "zh-CN", "source selection via keyboard");
+        AssertLayout(store.Load().Source == "zh-CN", "source language was not saved");
+        Ui.Pick(source, "en");
+        Ui.Pick(target, "zh-CN");
+        submit.PerformClick();
+        Until(() => output.Text == translated, "explicit languages");
+        ActionButton(main, "互换").PerformClick();
+        AssertLayout(input.Text == translated && output.Text == original && Ui.Id(source) == "zh-CN" && Ui.Id(target) == "en",
+            "swap did not reverse texts and selectors");
+        ActionButton(main, "互换").PerformClick();
+        var record = ActionButton(main, "录音");
+        record.Text = "结束录音";
+        Preview(main.Handle, Path.Combine(dest, "recording.png"));
+        Describe(main, "editor-recording-min");
+        record.Text = "录音";
+        speech.Text = "停止朗读";
+        Describe(main, "editor-speaking-min");
+        speech.Text = "朗读";
         OpenSettings(main, form =>
         {
             var normal = form.Size;
@@ -245,5 +389,6 @@ internal static partial class DesktopChecks
         });
         Contents(main).OfType<CheckBox>().Single(c => c.Visible && c.Text == "衔接上下文").Checked = true;
         Describe(main, "editor-context-min");
+        Preview(main.Handle, Path.Combine(dest, "context.png"));
     }
 }
